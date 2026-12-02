@@ -56,6 +56,8 @@ private:
 		S3InitializationConfig s3;
 		CacheInitializationConfig cache;
 		RuntimeInitializationConfig runtime;
+		//! Whether readers hold a SlateDB checkpoint instead of following the latest manifest.
+		bool reader_checkpoint = true;
 	};
 
 	void EnsureTemporaryFilesStayLocal(optional_ptr<FileOpener> opener);

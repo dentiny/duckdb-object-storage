@@ -465,6 +465,21 @@ pub unsafe extern "C" fn slatedb_fs_create_s3(
     })
 }
 
+/// Sets whether readers hold a SlateDB checkpoint. Call before the first open:
+/// readers that are already open keep their mode.
+#[no_mangle]
+pub unsafe extern "C" fn slatedb_fs_set_reader_checkpoint(
+    fs: *mut FfiFileSystem,
+    enabled: i32,
+) -> i32 {
+    ffi_result(|| {
+        let fs = unsafe { fs.as_mut() }
+            .ok_or_else(|| Error::invalid_argument("filesystem pointer must not be null"))?;
+        fs.fs.set_reader_checkpoint(enabled != 0);
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn slatedb_fs_destroy(fs: *mut FfiFileSystem) {
     if fs.is_null() {

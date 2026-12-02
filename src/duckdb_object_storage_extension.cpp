@@ -88,6 +88,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption("duckdb_objfs_persistent_cache_on_compaction",
 	                          "Populate the persistent cache from compaction output", LogicalType::BOOLEAN,
 	                          Value(false), SLATEDB_FREEZE_GUARD("duckdb_objfs_persistent_cache_on_compaction"));
+
+	// Reader configuration.
+	config.AddExtensionOption("duckdb_objfs_reader_checkpoint",
+	                          "Hold a SlateDB checkpoint while reading; false follows the latest manifest and "
+	                          "writes nothing to the bucket",
+	                          LogicalType::BOOLEAN, Value(true),
+	                          SLATEDB_FREEZE_GUARD("duckdb_objfs_reader_checkpoint"));
 	auto file_system = make_uniq<SlateDBFileSystem>();
 	loader.RegisterFunction(GetSlateDBCacheStatsFunction(*file_system));
 	loader.RegisterFunction(GetSlateDBIoStatsFunction(*file_system));

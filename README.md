@@ -137,8 +137,26 @@ SET duckdb_objfs_persistent_cache_on_compaction = false;
 
 The part size must be a non-zero multiple of 1024 bytes.
 
-All `duckdb_objfs_*` settings — the backend, root, bucket, and the cache
-settings above — are read once when the filesystem is initialized, at the
+## Reader checkpoints
+
+By default every SlateDB reader holds a checkpoint: opening it writes the
+checkpoint to the manifest and closing it removes it, so the garbage collector
+keeps every SST the reader may still read. Each open then costs several serial
+object-store round trips and needs write access to the bucket, even for a
+`READ_ONLY` attach.
+
+Set `duckdb_objfs_reader_checkpoint = false` to have readers follow the latest
+manifest instead. They write nothing to the bucket and open faster, but a read
+that keeps using an SST more than the garbage collector's minimum age (five
+minutes by default) after compaction replaced it can fail:
+
+```sql
+SET duckdb_objfs_reader_checkpoint = false;
+ATTACH 'duckdb_objfs://my.db' AS db (READ_ONLY);
+```
+
+All `duckdb_objfs_*` settings — the backend, root, bucket, and the cache and
+reader settings above — are read once when the filesystem is initialized, at the
 first `duckdb_objfs://` access. Configure them beforehand: changing any of
 them afterwards fails with an error instead of being silently ignored.
 Restart the database to use different values.

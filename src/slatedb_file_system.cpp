@@ -98,6 +98,8 @@ void SlateDBFileSystem::Initialize(const InitializationConfig &config) {
 		                  "initialize S3-backed SlateDB filesystem");
 	}
 	impl.reset(ptr);
+	ThrowSlateDBError(slatedb_fs_set_reader_checkpoint(impl.get(), config.reader_checkpoint),
+	                  "configure SlateDB reader checkpoints");
 }
 
 SlateDBFileSystem::InitializationConfig SlateDBFileSystem::ReadInitializationConfig(optional_ptr<FileOpener> opener) {
@@ -109,6 +111,7 @@ SlateDBFileSystem::InitializationConfig SlateDBFileSystem::ReadInitializationCon
 	result.backend = StringUtil::Lower(result.backend);
 	result.cache = ReadCacheInitializationConfig(opener);
 	result.runtime = ReadRuntimeInitializationConfig(opener);
+	result.reader_checkpoint = ReadReaderCheckpointSetting(opener);
 	if (result.backend == SlateDBBackend::LOCAL) {
 		result.local_root = GetOptionalSetting(opener, "duckdb_objfs_root");
 		if (result.local_root.empty()) {
@@ -168,6 +171,7 @@ void SlateDBFileSystem::FreezeSettingsSnapshot(optional_ptr<FileOpener> opener, 
 	    Value::BOOLEAN(config.cache.persistent_cache_on_flush).ToString();
 	values["duckdb_objfs_persistent_cache_on_compaction"] =
 	    Value::BOOLEAN(config.cache.persistent_cache_on_compaction).ToString();
+	values["duckdb_objfs_reader_checkpoint"] = Value::BOOLEAN(config.reader_checkpoint).ToString();
 	database->GetObjectCache().Put(string(FrozenSlateDBSettings::CACHE_KEY), std::move(frozen));
 }
 

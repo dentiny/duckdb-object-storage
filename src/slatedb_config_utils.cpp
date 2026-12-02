@@ -94,6 +94,10 @@ CacheInitializationConfig ReadCacheInitializationConfig(optional_ptr<FileOpener>
 	return result;
 }
 
+bool ReadReaderCheckpointSetting(optional_ptr<FileOpener> opener) {
+	return GetSettingOrDefault<bool>(opener, "duckdb_objfs_reader_checkpoint", true);
+}
+
 RuntimeInitializationConfig ReadRuntimeInitializationConfig(optional_ptr<FileOpener> opener) {
 	RuntimeInitializationConfig result;
 	auto database = FileOpener::TryGetDatabase(opener);
