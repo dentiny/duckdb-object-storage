@@ -148,6 +148,9 @@ int32_t slatedb_fs_create_local(const char *root, const slatedb_cache_config *ca
                                 const slatedb_runtime_config *runtime_config, slatedb_fs **output);
 int32_t slatedb_fs_create_s3(const slatedb_s3_config *config, const slatedb_cache_config *cache_config,
                              const slatedb_runtime_config *runtime_config, slatedb_fs **output);
+// Sets whether readers hold a SlateDB checkpoint (non-zero, the default) or follow the latest manifest without
+// writing to the object store. Readers opened before the call keep their mode.
+int32_t slatedb_fs_set_reader_checkpoint(slatedb_fs *fs, int32_t enabled);
 void slatedb_fs_destroy(slatedb_fs *fs);
 int32_t slatedb_fs_get_cache_stats(const slatedb_fs *fs, slatedb_cache_stats *output);
 int32_t slatedb_fs_get_io_stats(const slatedb_fs *fs, slatedb_io_stats *output);

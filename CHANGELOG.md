@@ -1,5 +1,11 @@
 ## Unreleased
 
+### Added
+
+- `duckdb_objfs_reader_checkpoint` (default `true`). Set it to `false` to open
+  SlateDB readers in `FollowLatest` mode: they write nothing to the bucket and
+  skip the checkpoint round trips on every open.
+
 ### Fixed
 
 - Match SlateDB 0.18 synchronous transaction creation and use the same

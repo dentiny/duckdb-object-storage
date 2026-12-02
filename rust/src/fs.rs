@@ -41,6 +41,8 @@ pub struct SlateDbFileSystem {
     object_store: Arc<dyn ObjectStore>,
     cache_config: CacheConfig,
     db_cache: Option<Arc<dyn DbCache>>,
+    /// Whether readers hold a SlateDB checkpoint; see `set_reader_checkpoint`.
+    reader_checkpoint: bool,
     /// Keyed by `database_group`.
     databases: Mutex<HashMap<String, Arc<Mutex<SlateDbClient>>>>,
     closed: bool,
@@ -101,6 +103,7 @@ impl SlateDbFileSystem {
             object_store: Arc::new(SlateDbObjectStore::new(operator)),
             cache_config,
             db_cache,
+            reader_checkpoint: true,
             databases: Mutex::new(HashMap::new()),
             closed: false,
             cache_metrics: CacheMetrics::new(),
@@ -394,6 +397,28 @@ impl SlateDbFileSystem {
         ))
     }
 
+    /// Chooses how readers opened from now on track the database.
+    ///
+    /// With a checkpoint (the default), opening a reader writes a SlateDB
+    /// checkpoint to the manifest and closing it removes the checkpoint, so
+    /// the garbage collector keeps every SST the reader may still read. That
+    /// costs several serial object store round trips per open and needs write
+    /// access to the bucket. Without one, the reader follows the latest
+    /// manifest and writes nothing; a read that holds an SST for longer than
+    /// the garbage collector's minimum age after compaction replaced it can
+    /// then fail.
+    pub fn set_reader_checkpoint(&mut self, enabled: bool) {
+        self.reader_checkpoint = enabled;
+    }
+
+    fn reader_mode(&self) -> DbReaderMode {
+        if self.reader_checkpoint {
+            DbReaderMode::ManagedCheckpoint
+        } else {
+            DbReaderMode::FollowLatest
+        }
+    }
+
     async fn open_writer(&self, group: &str) -> Result<Arc<Db>> {
         let settings = Settings {
             object_store_cache_options: self.cache_config.object_store_cache_options(),
@@ -419,7 +444,7 @@ impl SlateDbFileSystem {
         };
         let mut builder =
             DbReader::builder(self.slatedb_path(group), Arc::clone(&self.object_store))
-                .with_reader_mode(DbReaderMode::ManagedCheckpoint)
+                .with_reader_mode(self.reader_mode())
                 .with_options(options)
                 .with_metrics_recorder(self.cache_metrics.recorder());
         match &self.db_cache {

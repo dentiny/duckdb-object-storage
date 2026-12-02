@@ -93,6 +93,8 @@ string GetOptionalSetting(optional_ptr<FileOpener> opener, const Identifier &nam
 S3InitializationConfig ReadS3InitializationConfig(optional_ptr<FileOpener> opener);
 CacheInitializationConfig ReadCacheInitializationConfig(optional_ptr<FileOpener> opener);
 RuntimeInitializationConfig ReadRuntimeInitializationConfig(optional_ptr<FileOpener> opener);
+//! Whether readers hold a SlateDB checkpoint (`duckdb_objfs_reader_checkpoint`, default true).
+bool ReadReaderCheckpointSetting(optional_ptr<FileOpener> opener);
 
 //! Throws if the SlateDB filesystem is already initialized and `new_value` differs from the value the filesystem was
 //! initialized with.
