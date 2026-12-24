@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use slatedb::{Db, DbReadOps, IsolationLevel};
 
+use crate::chunk_store::key_scan_options;
 use crate::error::{Error, Result};
 use crate::file_metadata::FileMetadata;
+use crate::gc_gate::{ActiveReadGcGate, ActiveReadGuard, WriterDb};
 use crate::keys::{chunk_prefix, metadata_key};
 
 const NEXT_FILE_ID_KEY: &[u8] = b"m/0000000000000000/next_file_id";
@@ -14,11 +16,28 @@ const PATH_PREFIX: &[u8] = b"p/";
 /// Reads and updates metadata shared by every logical file in a database.
 pub(crate) struct DatabaseMetadata<T> {
     client: Arc<T>,
+    gc_gate: Option<Arc<ActiveReadGcGate>>,
 }
 
 impl<T> DatabaseMetadata<T> {
     pub(crate) fn new(client: Arc<T>) -> Self {
-        Self { client }
+        Self {
+            client,
+            gc_gate: None,
+        }
+    }
+
+    fn enter_gc_gate(&self) -> Option<ActiveReadGuard<'_>> {
+        self.gc_gate.as_deref().map(ActiveReadGcGate::enter)
+    }
+}
+
+impl DatabaseMetadata<Db> {
+    pub(crate) fn for_writer(writer: &WriterDb) -> Self {
+        Self {
+            client: Arc::clone(&writer.db),
+            gc_gate: Some(Arc::clone(&writer.gc_gate)),
+        }
     }
 }
 
@@ -29,11 +48,13 @@ impl<T: DbReadOps + Sync> DatabaseMetadata<T> {
     /// does not read file metadata or scan chunks.
     pub(crate) async fn file_exists(&self, path: &str) -> Result<bool> {
         validate_path(path)?;
+        let _guard = self.enter_gc_gate();
         Ok(self.client.get(path_key(path)).await?.is_some())
     }
 
     pub(crate) async fn open_file(&self, path: &str) -> Result<(u64, FileMetadata)> {
         validate_path(path)?;
+        let _guard = self.enter_gc_gate();
         find_file(self.client.as_ref(), path)
             .await?
             .ok_or_else(|| Error::file_not_found(path))
@@ -44,6 +65,7 @@ impl DatabaseMetadata<Db> {
     /// Atomically removes a path mapping, its metadata, and all content chunks.
     pub(crate) async fn remove_file(&self, path: &str) -> Result<()> {
         validate_path(path)?;
+        let _guard = self.enter_gc_gate();
 
         let path_key = path_key(path);
         let transaction = self.client.begin(IsolationLevel::SerializableSnapshot)?;
@@ -56,7 +78,10 @@ impl DatabaseMetadata<Db> {
         transaction.delete(&path_key)?;
         transaction.delete(metadata_key(file_id))?;
 
-        let mut chunks = transaction.scan_prefix(chunk_prefix(file_id), ..).await?;
+        let scan_options = key_scan_options();
+        let mut chunks = transaction
+            .scan_prefix_with_options(chunk_prefix(file_id), .., &scan_options)
+            .await?;
         while let Some(chunk) = chunks.next().await? {
             transaction.delete(chunk.key)?;
         }
@@ -74,6 +99,7 @@ impl DatabaseMetadata<Db> {
             return Ok(());
         }
 
+        let _guard = self.enter_gc_gate();
         let source_key = path_key(source);
         let target_key = path_key(target);
         let transaction = self.client.begin(IsolationLevel::SerializableSnapshot)?;
@@ -90,8 +116,9 @@ impl DatabaseMetadata<Db> {
             if target_file_id != source_file_id {
                 transaction.delete(metadata_key(target_file_id))?;
 
+                let scan_options = key_scan_options();
                 let mut chunks = transaction
-                    .scan_prefix(chunk_prefix(target_file_id), ..)
+                    .scan_prefix_with_options(chunk_prefix(target_file_id), .., &scan_options)
                     .await?;
                 while let Some(chunk) = chunks.next().await? {
                     transaction.delete(chunk.key)?;
@@ -113,13 +140,17 @@ impl DatabaseMetadata<Db> {
         truncate_existing: bool,
     ) -> Result<(u64, FileMetadata)> {
         validate_path(path)?;
+        let _guard = self.enter_gc_gate();
 
         let path_key = path_key(path);
         let transaction = self.client.begin(IsolationLevel::SerializableSnapshot)?;
 
         if let Some((file_id, metadata)) = find_file(&transaction, path).await? {
             if truncate_existing {
-                let mut chunks = transaction.scan_prefix(chunk_prefix(file_id), ..).await?;
+                let scan_options = key_scan_options();
+                let mut chunks = transaction
+                    .scan_prefix_with_options(chunk_prefix(file_id), .., &scan_options)
+                    .await?;
                 while let Some(chunk) = chunks.next().await? {
                     transaction.delete(chunk.key)?;
                 }

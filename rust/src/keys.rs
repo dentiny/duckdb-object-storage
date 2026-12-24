@@ -29,8 +29,13 @@ impl fmt::Display for Prefix {
 /// Returns `c/<file_id:016x>/<chunk_index:016x>`.
 pub(crate) fn chunk_key(file_id: u64, chunk_index: u64) -> Vec<u8> {
     let mut key = chunk_prefix(file_id);
-    key.extend_from_slice(format!("{chunk_index:016x}").as_bytes());
+    key.extend_from_slice(&chunk_index_suffix(chunk_index));
     key
+}
+
+/// Returns `<chunk_index:016x>`, the suffix appended to [`chunk_prefix`].
+pub(crate) fn chunk_index_suffix(chunk_index: u64) -> Vec<u8> {
+    format!("{chunk_index:016x}").into_bytes()
 }
 
 /// Returns `c/<file_id:016x>/` for scanning every chunk in a file.
@@ -50,6 +55,8 @@ mod tests {
     #[test]
     fn chunk_key_is_zero_padded_hex() {
         assert_eq!(chunk_key(1, 0), b"c/0000000000000001/0000000000000000");
+        assert_eq!(chunk_index_suffix(0), b"0000000000000000");
+        assert_eq!(chunk_index_suffix(0x2a), b"000000000000002a");
     }
 
     #[test]

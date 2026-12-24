@@ -11,6 +11,7 @@ use crate::chunk_store::{ChunkStore, SlateDbChunkStore, SlateDbReaderChunkStore}
 use crate::error::{Error, Result};
 use crate::file_metadata::FileMetadata;
 use crate::flags::FileOpenFlags;
+use crate::gc_gate::WriterDb;
 use crate::keys;
 use crate::util::current_time_millis;
 
@@ -58,14 +59,17 @@ pub trait FileHandle: Debug + Send + Sync {
 }
 
 pub(crate) enum SlateFileClient {
-    ReadWrite(Arc<Db>),
+    ReadWrite(WriterDb),
     ReadOnly(Arc<DbReader>),
 }
 
 impl SlateFileClient {
     fn chunk_store(&self) -> Arc<dyn ChunkStore> {
         match self {
-            SlateFileClient::ReadWrite(db) => Arc::new(SlateDbChunkStore::new(Arc::clone(db))),
+            SlateFileClient::ReadWrite(writer) => Arc::new(SlateDbChunkStore::new(
+                Arc::clone(&writer.db),
+                Arc::clone(&writer.gc_gate),
+            )),
             SlateFileClient::ReadOnly(reader) => {
                 Arc::new(SlateDbReaderChunkStore::new(Arc::clone(reader)))
             }
@@ -74,7 +78,7 @@ impl SlateFileClient {
 
     fn writer(&self, file_id: u64) -> Result<&Db> {
         match self {
-            SlateFileClient::ReadWrite(db) => Ok(db),
+            SlateFileClient::ReadWrite(writer) => Ok(&writer.db),
             SlateFileClient::ReadOnly(_) => Err(Error::read_only_violation(format!(
                 "cannot sync file_id {file_id} through a read-only SlateDB client"
             ))),
@@ -116,7 +120,7 @@ impl SlateFileHandle {
         flags: FileOpenFlags,
     ) -> Result<Self> {
         Self::with_chunk_store_internal(
-            SlateFileClient::ReadWrite(db),
+            SlateFileClient::ReadWrite(WriterDb::unmanaged(db)),
             store,
             file_id,
             metadata,
@@ -364,7 +368,7 @@ mod tests {
 
         fn handle(&self, file_id: u64, flags: FileOpenFlags) -> SlateFileHandle {
             SlateFileHandle::new(
-                SlateFileClient::ReadWrite(Arc::clone(&self.db)),
+                SlateFileClient::ReadWrite(WriterDb::unmanaged(Arc::clone(&self.db))),
                 file_id,
                 new_metadata(),
                 flags,
@@ -399,7 +403,7 @@ mod tests {
                 .expect("metadata");
             let metadata = FileMetadata::decode_from_bytes(&bytes).unwrap();
             SlateFileHandle::new(
-                SlateFileClient::ReadWrite(Arc::clone(&self.db)),
+                SlateFileClient::ReadWrite(WriterDb::unmanaged(Arc::clone(&self.db))),
                 file_id,
                 metadata,
                 flags,
