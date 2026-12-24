@@ -10,8 +10,22 @@ use slatedb::{Db, DbReader};
 #[cfg(test)]
 use crate::error::Error;
 use crate::error::Result;
+use crate::gc_gate::ActiveReadGcGate;
 
 const SCAN_MAX_FETCH_TASKS: usize = 4;
+const KEY_SCAN_READ_AHEAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Scan options for bulk key-collection scans (truncate, remove, overwrite).
+///
+/// Uses pipelined multi-block read-ahead rather than `ScanOptions::default()`'s
+/// 1-byte / 1-task defaults, and avoids populating the block cache with chunks
+/// that are about to be deleted.
+pub(crate) fn key_scan_options() -> ScanOptions {
+    ScanOptions::default()
+        .with_read_ahead_bytes(KEY_SCAN_READ_AHEAD_BYTES)
+        .with_max_fetch_tasks(SCAN_MAX_FETCH_TASKS)
+        .with_cache_blocks(false)
+}
 
 /// Key/value reads a chunk manager issues. A trait rather than [`Db`] so tests
 /// can wrap it in a store that fails on demand.
@@ -32,24 +46,34 @@ pub(crate) trait ChunkStore: Send + Sync {
         read_ahead_bytes: usize,
     ) -> Result<Vec<(Bytes, Bytes)>>;
 
-    /// Keys under `prefix`, ascending.
-    async fn keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Bytes>>;
+    /// Keys under `prefix` starting at `start_suffix` (inclusive), ascending.
+    async fn keys_with_prefix_from(&self, prefix: &[u8], start_suffix: &[u8])
+        -> Result<Vec<Bytes>>;
 }
 
 /// Reads served straight from SlateDB.
 pub(crate) struct SlateDbChunkStore {
     db: Arc<Db>,
+    gc_gate: Arc<ActiveReadGcGate>,
 }
 
 impl SlateDbChunkStore {
-    pub(crate) fn new(db: Arc<Db>) -> Self {
-        Self { db }
+    pub(crate) fn new(db: Arc<Db>, gc_gate: Arc<ActiveReadGcGate>) -> Self {
+        Self { db, gc_gate }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_unmanaged(db: Arc<Db>) -> Self {
+        let gc_gate = Arc::new(ActiveReadGcGate::new());
+        gc_gate.attach_db(&db);
+        Self { db, gc_gate }
     }
 }
 
 #[async_trait]
 impl ChunkStore for SlateDbChunkStore {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        let _guard = self.gc_gate.enter();
         Ok(self.db.get(key).await?)
     }
 
@@ -59,6 +83,7 @@ impl ChunkStore for SlateDbChunkStore {
         last: &[u8],
         read_ahead_bytes: usize,
     ) -> Result<Vec<(Bytes, Bytes)>> {
+        let _guard = self.gc_gate.enter();
         let options = ScanOptions::default()
             .with_read_ahead_bytes(read_ahead_bytes)
             .with_max_fetch_tasks(SCAN_MAX_FETCH_TASKS)
@@ -71,8 +96,17 @@ impl ChunkStore for SlateDbChunkStore {
         Ok(pairs)
     }
 
-    async fn keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Bytes>> {
-        let mut iter = self.db.scan_prefix(prefix, ..).await?;
+    async fn keys_with_prefix_from(
+        &self,
+        prefix: &[u8],
+        start_suffix: &[u8],
+    ) -> Result<Vec<Bytes>> {
+        let _guard = self.gc_gate.enter();
+        let options = key_scan_options();
+        let mut iter = self
+            .db
+            .scan_prefix_with_options(prefix, start_suffix.., &options)
+            .await?;
         let mut keys = Vec::new();
         while let Some(kv) = iter.next().await? {
             keys.push(kv.key);
@@ -119,8 +153,16 @@ impl ChunkStore for SlateDbReaderChunkStore {
         Ok(pairs)
     }
 
-    async fn keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Bytes>> {
-        let mut iter = self.reader.scan_prefix(prefix, ..).await?;
+    async fn keys_with_prefix_from(
+        &self,
+        prefix: &[u8],
+        start_suffix: &[u8],
+    ) -> Result<Vec<Bytes>> {
+        let options = key_scan_options();
+        let mut iter = self
+            .reader
+            .scan_prefix_with_options(prefix, start_suffix.., &options)
+            .await?;
         let mut keys = Vec::new();
         while let Some(kv) = iter.next().await? {
             keys.push(kv.key);
@@ -140,7 +182,7 @@ pub(crate) struct FaultyChunkStore {
 impl FaultyChunkStore {
     pub(crate) fn new(db: Arc<Db>) -> Self {
         Self {
-            inner: SlateDbChunkStore::new(db),
+            inner: SlateDbChunkStore::new_unmanaged(db),
             fail_next: AtomicBool::new(false),
         }
     }
@@ -180,9 +222,13 @@ impl ChunkStore for FaultyChunkStore {
             .await
     }
 
-    async fn keys_with_prefix(&self, prefix: &[u8]) -> Result<Vec<Bytes>> {
+    async fn keys_with_prefix_from(
+        &self,
+        prefix: &[u8],
+        start_suffix: &[u8],
+    ) -> Result<Vec<Bytes>> {
         self.take_fault()?;
-        self.inner.keys_with_prefix(prefix).await
+        self.inner.keys_with_prefix_from(prefix, start_suffix).await
     }
 }
 
@@ -211,7 +257,7 @@ mod tests {
         for key in [b"k/1", b"k/2", b"k/3", b"k/4"] {
             db.put(key, b"v").await.expect("put");
         }
-        let store = SlateDbChunkStore::new(Arc::clone(&db));
+        let store = SlateDbChunkStore::new_unmanaged(Arc::clone(&db));
 
         let scanned = store.scan_inclusive(b"k/2", b"k/3", 2).await.unwrap();
         let keys = scanned
@@ -225,7 +271,14 @@ mod tests {
 
         assert!(store.get(b"k/1").await.unwrap().is_some());
         assert!(store.get(b"k/9").await.unwrap().is_none());
-        assert_eq!(store.keys_with_prefix(b"k/").await.unwrap().len(), 4);
+        assert_eq!(
+            store.keys_with_prefix_from(b"k/", b"").await.unwrap().len(),
+            4
+        );
+        assert_eq!(
+            store.keys_with_prefix_from(b"k/", b"3").await.unwrap(),
+            vec![Bytes::from_static(b"k/3"), Bytes::from_static(b"k/4")]
+        );
 
         db.close().await.expect("close slatedb");
     }
@@ -242,10 +295,13 @@ mod tests {
 
         store.fail_next_operation();
         assert!(matches!(
-            store.keys_with_prefix(b"k/").await,
+            store.keys_with_prefix_from(b"k/", b"").await,
             Err(Error::SlateDb(_))
         ));
-        assert_eq!(store.keys_with_prefix(b"k/").await.unwrap().len(), 1);
+        assert_eq!(
+            store.keys_with_prefix_from(b"k/", b"").await.unwrap().len(),
+            1
+        );
 
         store.fail_next_operation();
         assert!(matches!(

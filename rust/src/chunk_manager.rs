@@ -288,9 +288,10 @@ impl ChunkManager {
     }
 
     async fn collect_persisted_chunk_indices(&self, min_chunk_idx: u64) -> Result<Vec<u64>> {
+        let start_suffix = keys::chunk_index_suffix(min_chunk_idx);
         let keys = self
             .store
-            .keys_with_prefix(&keys::chunk_prefix(self.file_id))
+            .keys_with_prefix_from(&keys::chunk_prefix(self.file_id), &start_suffix)
             .await?;
 
         let mut chunk_indices = Vec::new();
@@ -403,7 +404,7 @@ mod tests {
         }
 
         fn manager(&self, file_id: u64) -> ChunkManager {
-            let store = Arc::new(SlateDbChunkStore::new(Arc::clone(&self.db)));
+            let store = Arc::new(SlateDbChunkStore::new_unmanaged(Arc::clone(&self.db)));
             ChunkManager::new(store, file_id, SMALL_CHUNK, 0)
         }
 
@@ -465,7 +466,7 @@ mod tests {
     #[tokio::test]
     async fn base_offset_starts_full_chunks_after_it() {
         let fixture = TestDb::new().await;
-        let store = Arc::new(SlateDbChunkStore::new(Arc::clone(&fixture.db)));
+        let store = Arc::new(SlateDbChunkStore::new_unmanaged(Arc::clone(&fixture.db)));
         // Chunk 0 is [0, 3), chunk 1 is [3, 11), chunk 2 is [11, 19).
         let mut manager = ChunkManager::new(store, 9, SMALL_CHUNK, 3);
 
@@ -612,6 +613,84 @@ mod tests {
         assert!(matches!(manager.truncate(0).await, Err(Error::SlateDb(_))));
 
         assert_eq!(read_to_vec(&manager, 10, 0).await, b"abcdefghij");
+
+        drop(manager);
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn truncate_scans_only_from_the_first_deleted_chunk() {
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use slatedb::bytes::Bytes;
+
+        struct RecordingStore {
+            inner: SlateDbChunkStore,
+            scan_starts: Mutex<Vec<Vec<u8>>>,
+        }
+
+        #[async_trait]
+        impl ChunkStore for RecordingStore {
+            async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+                self.inner.get(key).await
+            }
+
+            async fn scan_inclusive(
+                &self,
+                first: &[u8],
+                last: &[u8],
+                read_ahead_bytes: usize,
+            ) -> Result<Vec<(Bytes, Bytes)>> {
+                self.inner
+                    .scan_inclusive(first, last, read_ahead_bytes)
+                    .await
+            }
+
+            async fn keys_with_prefix_from(
+                &self,
+                prefix: &[u8],
+                start_suffix: &[u8],
+            ) -> Result<Vec<Bytes>> {
+                self.scan_starts
+                    .lock()
+                    .expect("lock scan_starts")
+                    .push(start_suffix.to_vec());
+                self.inner.keys_with_prefix_from(prefix, start_suffix).await
+            }
+        }
+
+        let fixture = TestDb::new().await;
+        let store = Arc::new(RecordingStore {
+            inner: SlateDbChunkStore::new_unmanaged(Arc::clone(&fixture.db)),
+            scan_starts: Mutex::new(Vec::new()),
+        });
+        let mut manager =
+            ChunkManager::new(Arc::clone(&store) as Arc<dyn ChunkStore>, 5, SMALL_CHUNK, 0);
+
+        // Persist 4 chunks (indices 0..=3), then truncate into chunk 1 so only
+        // chunks >= 2 should be scanned and deleted.
+        manager
+            .write(b"aaaaaaaabbbbbbbbccccccccdddddddd", 0)
+            .await
+            .unwrap();
+        flush(&mut manager, &fixture.db).await;
+
+        manager.truncate(SMALL_CHUNK as u64 + 3).await.unwrap();
+        flush(&mut manager, &fixture.db).await;
+
+        let starts = store.scan_starts.lock().expect("lock scan_starts").clone();
+        assert_eq!(starts, vec![keys::chunk_index_suffix(2)]);
+        assert_eq!(
+            manager
+                .read_chunks_from_store(&[0, 1, 2, 3])
+                .await
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
 
         drop(manager);
         fixture.close().await;

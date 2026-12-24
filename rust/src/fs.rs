@@ -3,10 +3,12 @@ use std::sync::Arc;
 
 use opendal::services::{Fs, Memory, S3};
 use opendal::Operator;
-use slatedb::config::{DbReaderOptions, Settings};
+use slatedb::config::{DbReaderOptions, GarbageCollectorOptions, Settings};
 use slatedb::db_cache::DbCache;
 use slatedb::object_store::ObjectStore;
-use slatedb::{Db, DbReader, DbReaderMode, ErrorKind as SlateDbErrorKind};
+use slatedb::{
+    Db, DbReader, DbReaderMode, ErrorKind as SlateDbErrorKind, GarbageCollectorBuilder, GcFilter,
+};
 use tokio::sync::Mutex;
 
 use crate::cache::{CacheConfig, CacheMetrics};
@@ -14,6 +16,7 @@ use crate::database_metadata::DatabaseMetadata;
 use crate::error::{Error, Result};
 use crate::file_handle::{FileHandle, SlateFileClient, SlateFileHandle};
 use crate::flags::FileOpenFlags;
+use crate::gc_gate::{ActiveReadGcGate, WriterDb};
 use crate::io_metrics::IoMetrics;
 use crate::opendal_io_metrics_layer::IoMetricsLayer;
 use crate::slatedb_object_store::SlateDbObjectStore;
@@ -50,7 +53,7 @@ pub struct SlateDbFileSystem {
 
 #[derive(Clone, Default)]
 struct SlateDbClient {
-    read_write: Option<Arc<Db>>,
+    read_write: Option<WriterDb>,
     reader: Option<Arc<DbReader>>,
 }
 
@@ -202,12 +205,12 @@ impl SlateDbFileSystem {
         path: &str,
         flags: FileOpenFlags,
     ) -> Result<Box<dyn FileHandle + Send>> {
-        let db = self.write_db(path, flags.create).await?;
-        let (file_id, metadata) = DatabaseMetadata::new(Arc::clone(&db))
+        let writer = self.write_db(path, flags.create).await?;
+        let (file_id, metadata) = DatabaseMetadata::for_writer(&writer)
             .prepare_file_for_open(path, flags.create, flags.truncate_existing)
             .await?;
         Ok(Box::new(SlateFileHandle::new(
-            SlateFileClient::ReadWrite(db),
+            SlateFileClient::ReadWrite(writer),
             file_id,
             metadata,
             flags,
@@ -220,12 +223,12 @@ impl SlateDbFileSystem {
         flags: FileOpenFlags,
     ) -> Result<Box<dyn FileHandle + Send>> {
         let client = self.read_client(path).await?;
-        if let Some(db) = client.read_write {
-            let (file_id, metadata) = DatabaseMetadata::new(Arc::clone(&db))
+        if let Some(writer) = client.read_write {
+            let (file_id, metadata) = DatabaseMetadata::for_writer(&writer)
                 .open_file(path)
                 .await?;
             return Ok(Box::new(SlateFileHandle::new(
-                SlateFileClient::ReadWrite(db),
+                SlateFileClient::ReadWrite(writer),
                 file_id,
                 metadata,
                 flags,
@@ -250,7 +253,11 @@ impl SlateDbFileSystem {
     pub async fn file_exists(&self, path: &str) -> Result<bool> {
         match self.read_client(path).await {
             Ok(client) => match (client.read_write, client.reader) {
-                (Some(db), _) => DatabaseMetadata::new(db).file_exists(path).await,
+                (Some(writer), _) => {
+                    DatabaseMetadata::for_writer(&writer)
+                        .file_exists(path)
+                        .await
+                }
                 (None, Some(reader)) => DatabaseMetadata::new(reader).file_exists(path).await,
                 (None, None) => unreachable!("read client must contain a reader or writer"),
             },
@@ -261,8 +268,10 @@ impl SlateDbFileSystem {
 
     /// Atomically removes a logical file and all of its persisted state.
     pub async fn remove_file(&self, path: &str) -> Result<()> {
-        let db = self.write_db(path, false).await?;
-        DatabaseMetadata::new(db).remove_file(path).await
+        let writer = self.write_db(path, false).await?;
+        DatabaseMetadata::for_writer(&writer)
+            .remove_file(path)
+            .await
     }
 
     /// Atomically moves a logical file within its database, replacing the
@@ -273,8 +282,10 @@ impl SlateDbFileSystem {
                 "cannot move '{source}' to '{target}': files of different databases are stored separately"
             )));
         }
-        let db = self.write_db(source, false).await?;
-        DatabaseMetadata::new(db).move_file(source, target).await
+        let writer = self.write_db(source, false).await?;
+        DatabaseMetadata::for_writer(&writer)
+            .move_file(source, target)
+            .await
     }
 
     /// Flush and close every open database.
@@ -289,8 +300,8 @@ impl SlateDbFileSystem {
                 let mut client = client.lock().await;
                 std::mem::take(&mut *client)
             };
-            if let Some(db) = client.read_write {
-                if let (Ok(()), Err(error)) = (&result, db.close().await) {
+            if let Some(writer) = client.read_write {
+                if let (Ok(()), Err(error)) = (&result, writer.db.close().await) {
                     result = Err(error.into());
                 }
             }
@@ -350,7 +361,7 @@ impl SlateDbFileSystem {
     /// Returns the writer for the database `path` belongs to, opening it on
     /// first use. Opening a writer creates a SlateDB, so non-creating operations
     /// first open a reader to verify that the database exists.
-    async fn write_db(&self, path: &str, create: bool) -> Result<Arc<Db>> {
+    async fn write_db(&self, path: &str, create: bool) -> Result<WriterDb> {
         if self.closed {
             return Err(filesystem_closed());
         }
@@ -358,8 +369,8 @@ impl SlateDbFileSystem {
         let group = database_group(path);
         let client = self.client_for_group(&group).await;
         let mut client = client.lock().await;
-        if let Some(db) = &client.read_write {
-            return Ok(Arc::clone(db));
+        if let Some(writer) = &client.read_write {
+            return Ok(writer.clone());
         }
 
         if !create && client.reader.is_none() {
@@ -370,9 +381,9 @@ impl SlateDbFileSystem {
             client.reader = Some(reader);
         }
 
-        let db = self.open_writer(&group).await?;
-        client.read_write = Some(Arc::clone(&db));
-        Ok(db)
+        let writer = self.open_writer(&group).await?;
+        client.read_write = Some(writer.clone());
+        Ok(writer)
     }
 
     /// For example, group `dir/database.db` under `root` is stored at
@@ -394,13 +405,23 @@ impl SlateDbFileSystem {
         ))
     }
 
-    async fn open_writer(&self, group: &str) -> Result<Arc<Db>> {
+    async fn open_writer(&self, group: &str) -> Result<WriterDb> {
+        let path = self.slatedb_path(group);
+        let gc_gate = Arc::new(ActiveReadGcGate::new());
+        let attach_guard = gc_gate.attach_guard();
         let settings = Settings {
             object_store_cache_options: self.cache_config.object_store_cache_options(),
+            // Installed through `with_gc_builder` below so the gate wraps the
+            // default GC tasks without triggering SlateDB's duplicate-config warning.
+            garbage_collector_options: None,
             ..Settings::default()
         };
-        let mut builder = Db::builder(self.slatedb_path(group), Arc::clone(&self.object_store))
+        let gc_builder = GarbageCollectorBuilder::new(path.clone(), Arc::clone(&self.object_store))
+            .with_options(GarbageCollectorOptions::default())
+            .with_gc_filter(Arc::clone(&gc_gate) as Arc<dyn GcFilter>);
+        let mut builder = Db::builder(path, Arc::clone(&self.object_store))
             .with_settings(settings)
+            .with_gc_builder(gc_builder)
             .with_metrics_recorder(self.cache_metrics.recorder());
         match &self.db_cache {
             Some(cache) => {
@@ -408,7 +429,9 @@ impl SlateDbFileSystem {
             }
             None => builder = builder.with_db_cache_disabled(),
         }
-        Ok(Arc::new(builder.build().await?))
+        let db = Arc::new(builder.build().await?);
+        attach_guard.attach(&db);
+        Ok(WriterDb::new(db, gc_gate))
     }
 
     /// Returns `None` if the database has never been written.
@@ -853,6 +876,7 @@ mod tests {
             .write_db("recovery.wal", false)
             .await
             .expect("read-write database")
+            .db
             .scan_prefix(keys::chunk_prefix(file_id), ..)
             .await
             .expect("scan old chunks")
@@ -909,6 +933,7 @@ mod tests {
         fs.write_db("database.db", false)
             .await
             .expect("read-write database")
+            .db
             .write(batch)
             .await
             .expect("delete metadata");
@@ -938,7 +963,8 @@ mod tests {
         let db = fs
             .write_db("database.db", false)
             .await
-            .expect("read-write database");
+            .expect("read-write database")
+            .db;
         assert!(db
             .get(keys::metadata_key(file_id))
             .await
@@ -1012,7 +1038,8 @@ mod tests {
         let db = fs
             .write_db("database.db", false)
             .await
-            .expect("read-write database");
+            .expect("read-write database")
+            .db;
         assert!(db
             .get(keys::metadata_key(replaced_file_id))
             .await

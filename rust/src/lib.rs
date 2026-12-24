@@ -14,6 +14,7 @@ mod file_handle;
 mod file_metadata;
 mod flags;
 mod fs;
+mod gc_gate;
 mod io_metrics;
 mod keys;
 mod opendal_io_metrics_layer;
